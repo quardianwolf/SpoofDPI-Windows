@@ -1,0 +1,101 @@
+package netutil
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"strconv"
+	"time"
+)
+
+type dialResult struct {
+	conn net.Conn
+	err  error
+}
+
+// DialFastest attempts robust connections to the server
+// and returns the first successful conn. All the other connections will be
+// automatically canceled by calling `cancel()`
+func DialFastest(
+	ctx context.Context,
+	network string,
+	dst *Destination,
+) (net.Conn, error) {
+	if len(dst.Addrs) == 0 {
+		return nil, fmt.Errorf("no addresses provided to dial")
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	results := make(chan dialResult, len(dst.Addrs))
+
+	const maxConcurrency = 10
+	sem := make(chan struct{}, maxConcurrency) // semaphore
+
+	go func() {
+		for _, addr := range dst.Addrs {
+			// Get semaphore
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+
+			go func(ip net.IP) {
+				defer func() { <-sem }() // Return semaphore
+
+				targetAddr := net.JoinHostPort(ip.String(), strconv.Itoa(dst.Port))
+				dialer := &net.Dialer{}
+				if dst.Timeout > 0 {
+					dialer.Deadline = time.Now().Add(dst.Timeout)
+				}
+
+				// If Iface is specified, bind to the interface
+				if dst.Iface != nil {
+					if err := bindToInterface(network, dialer, dst.Iface, ip); err != nil {
+						select {
+						case results <- dialResult{conn: nil, err: err}:
+						case <-ctx.Done():
+						}
+						return
+					}
+				}
+
+				conn, err := dialer.DialContext(ctx, network, targetAddr)
+
+				select {
+				case results <- dialResult{conn: conn, err: err}:
+				case <-ctx.Done():
+					if conn != nil {
+						_ = conn.Close() // Close on context cancel
+					}
+				}
+			}(addr)
+		}
+	}()
+
+	var firstError error
+	failureCount := 0
+
+	for range dst.Addrs {
+		select {
+		case res := <-results:
+			if res.err == nil {
+				return res.conn, nil
+			}
+			if firstError == nil {
+				firstError = res.err
+			}
+			failureCount++
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	return nil, fmt.Errorf(
+		"all connection attempts failed (total %d): %w",
+		failureCount,
+		firstError,
+	)
+}

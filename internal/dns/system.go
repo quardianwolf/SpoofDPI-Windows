@@ -1,0 +1,107 @@
+package dns
+
+import (
+	"context"
+	"net"
+
+	"github.com/miekg/dns"
+	"github.com/rs/zerolog"
+	"github.com/xvzc/SpoofDPI/internal/config"
+)
+
+var _ Resolver = (*SystemResolver)(nil)
+
+type SystemResolver struct {
+	logger zerolog.Logger
+
+	*net.Resolver
+	defaultDNSOpts *config.DNSOptions
+}
+
+func NewSystemResolver(
+	logger zerolog.Logger,
+	defaultDNSOpts *config.DNSOptions,
+) *SystemResolver {
+	return &SystemResolver{
+		logger:         logger,
+		Resolver:       &net.Resolver{PreferGo: true},
+		defaultDNSOpts: defaultDNSOpts,
+	}
+}
+
+func (sr *SystemResolver) Info() []ResolverInfo {
+	return []ResolverInfo{
+		{
+			Name: "system",
+			Dst:  "builtin",
+		},
+	}
+}
+
+func (sr *SystemResolver) Resolve(
+	ctx context.Context,
+	domain string,
+	fallback Resolver,
+	rule *config.Rule,
+) (*RecordSet, error) {
+	opts := sr.defaultDNSOpts.Clone()
+	if rule != nil {
+		opts = opts.Merge(rule.DNS)
+	}
+
+	ips, err := sr.LookupIP(ctx, "ip", domain)
+	if err != nil {
+		return nil, err
+	}
+
+	return &RecordSet{
+		Addrs: filtterAddrs(ips, parseQueryTypes(*opts.QType)),
+		TTL:   0,
+	}, nil
+}
+
+func filtterAddrs(ips []net.IP, qTypes []uint16) []net.IP {
+	wantsA, wantsAAAA := false, false
+	for _, qType := range qTypes {
+		switch qType {
+		case dns.TypeA:
+			wantsA = true
+		case dns.TypeAAAA:
+			wantsAAAA = true
+		}
+
+		if wantsA && wantsAAAA {
+			break
+		}
+	}
+
+	if !wantsA && !wantsAAAA {
+		return []net.IP{}
+	}
+
+	filteredMap := make(map[string]net.IP)
+
+	for _, ip := range ips {
+		addrStr := ip.String()
+		if _, exists := filteredMap[addrStr]; exists {
+			continue
+		}
+
+		isIPv4 := ip.To4() != nil
+
+		if wantsA && isIPv4 {
+			filteredMap[addrStr] = ip
+		}
+
+		if wantsAAAA && !isIPv4 {
+			filteredMap[addrStr] = ip
+		}
+	}
+
+	filtered := make([]net.IP, 0, len(filteredMap))
+	for _, ip := range filteredMap {
+		filtered = append(filtered, ip)
+	}
+
+	return filtered
+}
